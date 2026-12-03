@@ -2,6 +2,7 @@ from pathlib import Path
 
 from advanced_alchemy.extensions.litestar import (
     AlembicAsyncConfig,
+    AsyncSessionConfig,
     EngineConfig,
     SQLAlchemyAsyncConfig,
 )
@@ -26,6 +27,7 @@ class DatabaseSettings(BaseModel):
         """Build the SQLAlchemy and Alembic configuration."""
         return SQLAlchemyAsyncConfig(
             connection_string=self.url.get_secret_value(),
+            session_config=AsyncSessionConfig(expire_on_commit=False),
             engine_config=EngineConfig(
                 echo=self.echo,
                 echo_pool=self.echo_pool,

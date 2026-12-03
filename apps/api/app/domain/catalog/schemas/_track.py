@@ -27,7 +27,6 @@ class CatalogTrack(CamelizeBaseStruct):
         cls,
         track: Track,
         *,
-        duration_ms: int | None,
         cover_url: str | None,
     ) -> CatalogTrack:
         """Build the HTTP representation of a track."""
@@ -44,7 +43,7 @@ class CatalogTrack(CamelizeBaseStruct):
         return cls(
             id=track.id,
             title=track.title,
-            duration_ms=duration_ms,
+            duration_ms=track.duration_ms,
             cover_url=cover_url,
             release=release_summary,
             artists=[

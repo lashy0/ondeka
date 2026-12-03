@@ -2,17 +2,26 @@ from typing import TYPE_CHECKING
 from uuid import UUID
 
 from advanced_alchemy.base import DefaultBase, UUIDAuditBase
-from sqlalchemy import CheckConstraint, ForeignKey, Integer, String, UniqueConstraint
+from sqlalchemy import (
+    BigInteger,
+    CheckConstraint,
+    Enum,
+    ForeignKey,
+    Integer,
+    String,
+    UniqueConstraint,
+)
 from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+from app.lib.media.types import AudioCodec
 
 if TYPE_CHECKING:
     from ._artist import Artist
-    from ._audio_file import AudioFile
     from ._release import Release
 
 
 class Track(UUIDAuditBase):
-    """A playable catalog entry, optionally placed on a release."""
+    """A catalog entry with a single audio source and an optional release."""
 
     __tablename__ = "track"
     __table_args__ = (
@@ -32,6 +41,22 @@ class Track(UUIDAuditBase):
             "length(trim(cover_storage_key)) > 0",
             name="cover_storage_key_nonblank",
         ),
+        CheckConstraint(
+            "length(trim(storage_key)) > 0",
+            name="storage_key_nonblank",
+        ),
+        CheckConstraint(
+            "duration_ms > 0",
+            name="duration_ms_positive",
+        ),
+        CheckConstraint(
+            "size_bytes > 0",
+            name="size_bytes_positive",
+        ),
+        CheckConstraint(
+            "sha256 ~ '^[0-9a-f]{64}$'",
+            name="sha256_format",
+        ),
     )
 
     title: Mapped[str] = mapped_column(String, nullable=False)
@@ -42,6 +67,19 @@ class Track(UUIDAuditBase):
     disc_number: Mapped[int | None] = mapped_column(Integer, nullable=True)
     track_number: Mapped[int | None] = mapped_column(Integer, nullable=True)
     cover_storage_key: Mapped[str | None] = mapped_column(String, nullable=True)
+    storage_key: Mapped[str | None] = mapped_column(String, unique=True)
+    codec: Mapped[AudioCodec | None] = mapped_column(
+        Enum(
+            AudioCodec,
+            name="audio_codec",
+            values_callable=lambda enum_cls: [item.value for item in enum_cls],
+            native_enum=False,
+            create_constraint=True,
+        )
+    )
+    duration_ms: Mapped[int | None] = mapped_column(Integer)
+    size_bytes: Mapped[int | None] = mapped_column(BigInteger)
+    sha256: Mapped[str | None] = mapped_column(String(64), unique=True)
 
     release: Mapped[Release | None] = relationship(
         back_populates="tracks",
@@ -52,12 +90,6 @@ class Track(UUIDAuditBase):
         cascade="save-update, merge, delete, delete-orphan",
         lazy="raise",
         order_by="TrackArtist.position",
-        passive_deletes=True,
-    )
-    audio_files: Mapped[list[AudioFile]] = relationship(
-        back_populates="track",
-        cascade="save-update, merge, delete, delete-orphan",
-        lazy="raise",
         passive_deletes=True,
     )
 

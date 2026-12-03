@@ -9,6 +9,8 @@ dependencies = [
     "litestar-autowire>=0.2.0",
     "litestar-granian>=0.17.0",
     "litestar[sqlalchemy]>=2.25.0",
+    "mediafile>=0.17.0",
+    "pillow>=13.0.0",
     "pydantic-settings>=2.16.3",
     "structlog>=26.1.0",
 ]
@@ -16,7 +18,7 @@ dependencies = [
 [dependency-groups]
 lint = [
   "ruff>=0.17.4",
-  "ty>=0.0.100",
+  "ty>=1.0.0",
 ]
 test = [
   "pytest>=9.2.0",

@@ -2,14 +2,21 @@ from uuid import UUID
 
 from advanced_alchemy.filters import LimitOffset
 from advanced_alchemy.service import OffsetPagination
-from litestar import Controller, MediaType, Request, get
+from litestar import Controller, Request, Response, Router, delete, get, post
 from litestar.di import NamedDependency, Provide
-from litestar.exceptions import NotFoundException
+from litestar.exceptions import HTTPException
+from litestar.exceptions.http_exceptions import RequestEntityTooLarge
 from litestar.openapi.datastructures import ResponseSpec
 from litestar.openapi.spec import Example
-from litestar.params import FromPath, SkipValidation
-from litestar.response import File
-from litestar.status_codes import HTTP_200_OK, HTTP_400_BAD_REQUEST, HTTP_404_NOT_FOUND
+from litestar.params import FromPath, MultipartBody, SkipValidation
+from litestar.status_codes import (
+    HTTP_200_OK,
+    HTTP_201_CREATED,
+    HTTP_204_NO_CONTENT,
+    HTTP_400_BAD_REQUEST,
+    HTTP_404_NOT_FOUND,
+    HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+)
 
 from app.domain.catalog import schemas as s
 from app.domain.catalog.deps import (
@@ -18,16 +25,16 @@ from app.domain.catalog.deps import (
     provide_track_service,
 )
 from app.domain.catalog.services import TrackDetails, TrackService
+from app.lib.media.exceptions import InvalidMediaError, MediaTooLargeError
 from app.lib.schema import ErrorResponse
 from app.lib.storage import MediaStorage
+from app.settings import Settings, get_settings
 
-TRACK_COVER_ROUTE = "catalog:tracks:cover"
+from ._covers import TRACK_COVER_ROUTE
+from ._responses import MULTIPART_OVERHEAD_BYTES, error_response, upload_errors
 
 
-def _track_response(
-    request: Request,
-    details: TrackDetails,
-) -> s.CatalogTrack:
+def _track_response(request: Request, details: TrackDetails) -> s.CatalogTrack:
     cover_url = (
         request.url_for(
             TRACK_COVER_ROUTE,
@@ -39,17 +46,26 @@ def _track_response(
 
     return s.CatalogTrack.from_model(
         details.track,
-        duration_ms=details.duration_ms,
         cover_url=cover_url,
     )
 
 
 class TrackController(Controller):
-    """Read tracks from the music catalog."""
+    """Read, add, and delete tracks in the music catalog."""
 
     path = "/tracks"
     tags = ["Catalog"]
-    dependencies = {"track_service": Provide(provide_track_service, sync_to_thread=False)}
+    dependencies = {
+        "track_service": Provide(provide_track_service, sync_to_thread=False),
+        "storage": Provide(provide_media_storage, sync_to_thread=False),
+    }
+    multipart_form_part_limit = 1
+
+    def __init__(self, owner: Router) -> None:
+        super().__init__(owner)
+        self.request_max_body_size = (
+            get_settings().media.max_audio_size_bytes + MULTIPART_OVERHEAD_BYTES
+        )
 
     @get(
         path="/",
@@ -134,55 +150,69 @@ class TrackController(Controller):
 
         return _track_response(request, track)
 
-    @get(
-        path="/{track_id:uuid}/cover",
-        operation_id="CatalogGetTrackCover",
-        name=TRACK_COVER_ROUTE,
-        summary="Get a track cover",
-        status_code=HTTP_200_OK,
-        media_type="image/*",
-        content_media_type="image/*",
-        response_description="Track or release cover image",
+    @post(
+        path="/",
+        operation_id="CatalogCreateTrack",
+        name="catalog:tracks:create",
+        summary="Add a track from an audio file",
+        status_code=HTTP_201_CREATED,
+        response_description="The newly created track",
         responses={
-            HTTP_404_NOT_FOUND: ResponseSpec(
-                data_container=ErrorResponse,
-                description="Track not found or no cover is available for the track or its release",
-                generate_examples=False,
-                examples=[
-                    Example(
-                        value={
-                            "status_code": HTTP_404_NOT_FOUND,
-                            "detail": "Track cover not found",
-                        },
-                    ),
-                ],
+            HTTP_200_OK: ResponseSpec(
+                data_container=s.CatalogTrack,
+                description="The existing track for the same file",
             ),
-        },
-        dependencies={
-            "storage": Provide(provide_media_storage, sync_to_thread=False),
+            **upload_errors(),
         },
     )
-    async def get_track_cover(
+    async def create_track(
+        self,
+        data: MultipartBody[s.FileUpload],
+        request: Request,
+        track_service: NamedDependency[TrackService],
+        storage: NamedDependency[MediaStorage],
+        settings: NamedDependency[Settings],
+    ) -> Response[s.CatalogTrack]:
+        """Store the audio file, returning the existing track for a duplicate."""
+        file = data["file"]
+
+        try:
+            track, created = await track_service.create_track(
+                file.file,
+                file.filename,
+                storage,
+                settings.media.max_audio_size_bytes,
+            )
+        except MediaTooLargeError as exc:
+            raise RequestEntityTooLarge(str(exc)) from exc
+        except InvalidMediaError as exc:
+            raise HTTPException(
+                status_code=HTTP_415_UNSUPPORTED_MEDIA_TYPE, detail=str(exc)
+            ) from exc
+
+        return Response(
+            content=_track_response(request, track),
+            status_code=HTTP_201_CREATED if created else HTTP_200_OK,
+            headers={
+                "Location": request.url_for("catalog:tracks:get", track_id=track.track.id),
+            },
+        )
+
+    @delete(
+        path="/{track_id:uuid}",
+        operation_id="CatalogDeleteTrack",
+        name="catalog:tracks:delete",
+        summary="Delete a track",
+        status_code=HTTP_204_NO_CONTENT,
+        responses={
+            HTTP_404_NOT_FOUND: error_response(HTTP_404_NOT_FOUND, "Track not found"),
+        },
+    )
+    async def delete_track(
         self,
         track_id: FromPath[UUID],
         track_service: NamedDependency[TrackService],
         storage: NamedDependency[MediaStorage],
-    ) -> File:
-        """Serve the track cover or fall back to its release cover."""
-        cover = await track_service.get_cover(track_id, storage)
-
-        if cover is None:
-            raise NotFoundException(
-                "Track cover not found",
-                headers={"Content-Type": MediaType.JSON},
-            )
-
-        path, media_type = cover
-
-        return File(
-            path=path,
-            media_type=media_type,
-            content_disposition_type="inline",
-            filename=f"cover{path.suffix.lower()}",
-            headers={"X-Content-Type-Options": "nosniff"},
-        )
+    ) -> None:
+        """Delete the track along with its files."""
+        await track_service.delete_track(track_id, storage)
