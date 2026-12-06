@@ -1,5 +1,6 @@
 from asyncio import to_thread
 from collections import defaultdict
+from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path, PurePosixPath
@@ -15,7 +16,7 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import joinedload, selectinload
 
-from app.db.models import Artist, Release, Track, TrackArtist
+from app.db.models import Artist, Release, Track, TrackArtist, TrackStatus
 from app.lib.media.audio import read_audio
 from app.lib.media.exceptions import InvalidMediaError
 from app.lib.media.images import image_media_type, image_suffix
@@ -44,7 +45,10 @@ class _TrackRepository(SQLAlchemyAsyncRepository[Track]):
                 Release.cover_storage_key,
             )
             .outerjoin(Track.release)
-            .where(Track.id == track_id)
+            .where(
+                Track.id == track_id,
+                Track.status == TrackStatus.READY,
+            )
         )
         row = result.one_or_none()
 
@@ -69,13 +73,14 @@ class TrackService(SQLAlchemyAsyncRepositoryReadService[Track, _TrackRepository]
                 Track.id.asc(),
             ],
             count_with_window_function=False,
+            status=TrackStatus.READY,
         )
 
         return [self._track_details(track) for track in tracks], total
 
     async def get_track(self, track_id: UUID) -> TrackDetails:
         """Return one track with its release and credits."""
-        track = await self.get(track_id)
+        track = await self.get_one(id=track_id, status=TrackStatus.READY)
 
         return self._track_details(track)
 
@@ -92,46 +97,89 @@ class TrackService(SQLAlchemyAsyncRepositoryReadService[Track, _TrackRepository]
         session = self.repository.session
 
         async with session.begin():
-            existing = await self.get_one_or_none(sha256=digest)
+            track = await self.get_one_or_none(sha256=digest)
 
-            if existing is not None:
-                return self._track_details(existing), False
+        if track is None:
+            track = await self._reserve_track(file, filename, size, digest)
 
-            audio = await to_thread(read_audio, file)
+        if track.status == TrackStatus.READY:
+            return self._track_details(track), False
 
-            if audio.duration_ms > 2**31 - 1:
-                raise InvalidMediaError("Invalid audio duration")
+        return await self._complete_upload(track, file, storage)
 
-            fallback = PurePosixPath(filename.replace("\\", "/")).stem
-            title = (audio.title or "").strip() or fallback
-            track_id = uuid4()
-            key = f"tracks/{track_id}{audio.suffix}"
-            statement = (
-                insert(Track)
-                .values(
-                    id=track_id,
-                    title=title.replace("\0", "").strip() or "Untitled",
-                    storage_key=key,
-                    codec=audio.codec,
-                    duration_ms=audio.duration_ms,
-                    size_bytes=size,
-                    sha256=digest,
-                )
-                .on_conflict_do_nothing(index_elements=[Track.sha256])
-                .returning(Track.id)
+    async def _reserve_track(
+        self,
+        file: SpooledTemporaryFile[bytes],
+        filename: str,
+        size: int,
+        digest: str,
+    ) -> Track:
+        audio = await to_thread(read_audio, file)
+
+        if audio.duration_ms > 2**31 - 1:
+            raise InvalidMediaError("Invalid audio duration")
+
+        fallback = PurePosixPath(filename.replace("\\", "/")).stem
+        title = (audio.title or "").strip() or fallback
+        track_id = uuid4()
+        key = f"tracks/{track_id}{audio.suffix}"
+        statement = (
+            insert(Track)
+            .values(
+                id=track_id,
+                title=title.replace("\0", "").strip() or "Untitled",
+                status=TrackStatus.PENDING,
+                storage_key=key,
+                codec=audio.codec,
+                duration_ms=audio.duration_ms,
+                size_bytes=size,
+                sha256=digest,
             )
+            .on_conflict_do_nothing(index_elements=[Track.sha256])
+            .returning(Track.id)
+        )
+        session = self.repository.session
+
+        async with session.begin():
             created_id = await session.scalar(statement)
 
-            if created_id is None:
-                return self._track_details(await self.get_one(sha256=digest)), False
-
-            if audio.artists:
+            if created_id is not None and audio.artists:
                 await self._add_artist_credits(created_id, audio.artists)
 
-            details = await self.get_track(created_id)
-            await to_thread(storage.write_file, key, file)
+            return await self.get_one(sha256=digest)
 
-        return details, True
+    async def _complete_upload(
+        self,
+        track: Track,
+        file: SpooledTemporaryFile[bytes],
+        storage: MediaStorage,
+    ) -> tuple[TrackDetails, bool]:
+        key = track.storage_key
+
+        if key is None:
+            raise ValueError(f"Pending track {track.id} has no storage key")
+
+        async with AsyncExitStack() as cleanup:
+            temporary_key = None
+
+            if await to_thread(storage.find_file, key) is None:
+                temporary_key = await cleanup.enter_async_context(storage.stage_file(key, file))
+
+            async with self.repository.session.begin():
+                current = await self._lock_track(track.id, include_pending=True)
+                became_ready = current.status == TrackStatus.PENDING
+
+                if became_ready:
+                    if await to_thread(storage.find_file, key) is None:
+                        if temporary_key is None:
+                            raise FileNotFoundError(key)
+
+                        await storage.move_file(temporary_key, key)
+
+                    current.status = TrackStatus.READY
+                    await self.repository.session.flush()
+
+                return await self.get_track(current.id), became_ready
 
     async def _add_artist_credits(self, track_id: UUID, names: tuple[str, ...]) -> None:
         session = self.repository.session
@@ -171,11 +219,7 @@ class TrackService(SQLAlchemyAsyncRepositoryReadService[Track, _TrackRepository]
 
         await session.flush()
 
-    async def delete_track(
-        self,
-        track_id: UUID,
-        storage: MediaStorage,
-    ) -> None:
+    async def delete_track(self, track_id: UUID, storage: MediaStorage) -> None:
         """Delete a track and clean up its files after committing."""
         session = self.repository.session
 
@@ -237,10 +281,12 @@ class TrackService(SQLAlchemyAsyncRepositoryReadService[Track, _TrackRepository]
 
         return None
 
-    async def _lock_track(self, track_id: UUID) -> Track:
-        track = await self.repository.session.get(Track, track_id, with_for_update=True)
+    async def _lock_track(self, track_id: UUID, *, include_pending: bool = False) -> Track:
+        track = await self.repository.session.get(
+            Track, track_id, with_for_update=True, populate_existing=True
+        )
 
-        if track is None:
+        if track is None or (not include_pending and track.status != TrackStatus.READY):
             raise NotFoundError("Track not found")
 
         return track

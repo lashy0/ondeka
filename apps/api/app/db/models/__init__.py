@@ -2,7 +2,7 @@ from app.lib.media.types import AudioCodec
 
 from ._artist import Artist
 from ._release import Release
-from ._track import Track, TrackArtist
+from ._track import Track, TrackArtist, TrackStatus
 
 __all__ = [
     "Artist",
@@ -10,4 +10,5 @@ __all__ = [
     "Release",
     "Track",
     "TrackArtist",
+    "TrackStatus",
 ]

@@ -1,3 +1,4 @@
+from enum import StrEnum
 from typing import TYPE_CHECKING
 from uuid import UUID
 
@@ -18,6 +19,13 @@ from app.lib.media.types import AudioCodec
 if TYPE_CHECKING:
     from ._artist import Artist
     from ._release import Release
+
+
+class TrackStatus(StrEnum):
+    """Whether a track is available in the catalog."""
+
+    PENDING = "pending"
+    READY = "ready"
 
 
 class Track(UUIDAuditBase):
@@ -60,6 +68,17 @@ class Track(UUIDAuditBase):
     )
 
     title: Mapped[str] = mapped_column(String, nullable=False)
+    status: Mapped[TrackStatus] = mapped_column(
+        Enum(
+            TrackStatus,
+            name="track_status",
+            values_callable=lambda enum_cls: [item.value for item in enum_cls],
+            native_enum=False,
+            create_constraint=True,
+        ),
+        server_default=TrackStatus.READY,
+        nullable=False,
+    )
     release_id: Mapped[UUID | None] = mapped_column(
         ForeignKey("release.id", ondelete="SET NULL"),
         index=True,
